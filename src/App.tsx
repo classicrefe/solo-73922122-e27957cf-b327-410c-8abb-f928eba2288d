@@ -11,7 +11,8 @@ import { describeEvent } from './score/labels';
 import {
   createInitialState,
   loadPersisted,
-  savePersisted,
+  writeSession,
+  subscribeRemoteSessions,
   turnerReducer,
   type TurnerState,
 } from './state/turner';
@@ -21,7 +22,7 @@ function initState(): TurnerState {
   const persisted = loadPersisted();
   if (persisted) {
     try {
-      const base = createInitialState(persisted.source);
+      const base = createInitialState(persisted.source, persisted.roundId);
       const index = Math.max(0, Math.min(persisted.index, base.events.length - 1));
       const exists = (id: string | null) =>
         id === null || base.events.some((e) => e.occId === id);
@@ -50,21 +51,53 @@ export default function App() {
   const [notice, setNotice] = useState<Notice | null>(null);
   const noticeTimer = useRef<number | null>(null);
 
+  // 本标签页的身份标识：用于忽略自己发出的跨页广播
+  const sessionIdRef = useRef<string>(
+    `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
+  );
+  // 本页已知的“最近一轮排练”id：本页状态处于该轮时才允许写续练记录
+  const latestRoundRef = useRef<number>(state.roundId);
+
   const range = useMemo(
     () => resolveLoopRange(state.marks, state.events),
     [state.marks, state.events],
   );
   const current = state.events[state.index] ?? state.events[0];
 
-  useEffect(() => {
-    savePersisted(state);
-  }, [state.source, state.index, state.marks]);
-
   const notify = useCallback((text: string, tone: Notice['tone'] = 'info') => {
     if (noticeTimer.current) window.clearTimeout(noticeTimer.current);
     setNotice({ id: Date.now(), text, tone });
     noticeTimer.current = window.setTimeout(() => setNotice(null), 3200);
   }, []);
+
+  /**
+   * 续练记录写入规则：
+   * - 只有本页仍属于“最近一轮排练”时才写；旧轮次页面的翻页 / 循环只在本页生效。
+   * - 每次成功换谱都会开启更高轮次，因此即便贴回完全相同的 JSON，旧轮次也无法覆盖新记录。
+   */
+  useEffect(() => {
+    if (state.roundId > latestRoundRef.current) latestRoundRef.current = state.roundId;
+    if (state.roundId === latestRoundRef.current) {
+      writeSession(state, sessionIdRef.current);
+    }
+  }, [state.source, state.index, state.marks, state.roundId]);
+
+  // 其它标签页开启更新一轮排练时：只让出续练记录的写入权，本页视图（旧谱/位置/循环）保持不变，
+  // 仍可翻页、设循环，但这些操作只在本页生效，不再写续练记录。
+  useEffect(() => {
+    return subscribeRemoteSessions(sessionIdRef.current, ({ roundId }) => {
+      if (roundId <= latestRoundRef.current) return;
+      latestRoundRef.current = roundId;
+      if (roundId > state.roundId) {
+        notify(
+          '另一标签页已成功换谱并开始新一轮排练；本页的翻页与循环操作只在本页生效，刷新后将恢复最近一轮的续练记录。',
+          'info',
+        );
+      }
+    });
+    // state.roundId 仅用于判断本页是否已落在旧轮次；通知回调本身是稳定的
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [state.roundId, notify]);
 
   const handleStep = useCallback(
     (dir: 1 | -1) => {
@@ -119,15 +152,25 @@ export default function App() {
     [],
   );
 
-  /** 换谱：解析成功才 dispatch；失败返回错误，现有 state（谱/位置/循环）原封不动 */
+  /**
+   * 换谱：解析成功才 dispatch；失败返回错误，现有 state（谱/位置/循环）原封不动，
+   * 续练记录也不会被改动。
+   *
+   * 成功时无论新旧 JSON 是否相同，都开启一轮新的排练：从新谱第一页开始、清空本页循环，
+   * 并把轮次 id 推到最高，使其它仍停在旧轮次的标签页无法再覆盖续练记录。
+   */
   const handleApplyJson = useCallback(
     (text: string): string | null => {
       try {
         const score = parseScoreText(text);
         const events = expandScore(score);
-        dispatch({ type: 'LOAD', source: text, score, events });
+        const nextRoundId = latestRoundRef.current + 1;
+        latestRoundRef.current = nextRoundId;
+        dispatch({ type: 'LOAD', source: text, score, events, roundId: nextRoundId });
         setJsonOpen(false);
-        notify(`已载入《${score.title}》：展开为 ${events.length} 个演奏位置，位置与循环已重置。`);
+        notify(
+          `已载入《${score.title}》：展开为 ${events.length} 个演奏位置，从第一页开始新一轮排练，循环已清空。`,
+        );
         return null;
       } catch (err) {
         return err instanceof Error ? err.message : String(err);
